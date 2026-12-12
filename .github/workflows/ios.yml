@@ -99,9 +99,11 @@ jobs:
           # Release, not Debug: the synthetic CV fixtures decode real-size
           # scenes and Debug pixel loops overrun xcodebuild's per-test
           # watchdog; its preempt-restart loop loses the whole suite.
-          # ENABLE_TESTABILITY: the suite is @testable, but Release defaults
-          # it OFF — the test build then can't resolve KeyCore ("Unable to
-          # resolve Swift module dependency"), breaking the whole step.
+          # ENABLE_TESTABILITY: the suite uses @testable import, and Xcode 27's
+          # explicit-module build resolves test imports strictly — a Release
+          # module "not compiled for testing" surfaces as
+          # "Unable to resolve Swift module dependency to a compatible module"
+          # and the whole test step dies in ~20s before any test runs.
           xcodebuild -project KeyDecoder.xcodeproj -scheme KeyDecoder \
             -configuration Release \
             -destination "platform=iOS Simulator,name=$SIM" \
