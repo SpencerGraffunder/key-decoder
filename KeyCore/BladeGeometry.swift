@@ -314,3 +314,21 @@ public enum BladeAnalyzer {
         )
     }
 }
+
+/// Issue #4 ("the key must be level in the bit-selection view and gallery").
+/// A single rotation angle drives both the live ImageFit mapping and the
+/// baked rotation of the saved corrected image, so review and gallery agree.
+public enum KeyLevel {
+    /// Rotation (radians, applied to image content in y-down space) that lays
+    /// the blade axis level. `bladeAngle` is BladeAnalysis.angle (θ with
+    /// y-down axes), `spineSlope` the user-adjusted spine slope in blade
+    /// (u,v) space — dragging the spine ends re-levels the image (issue #6
+    /// top/baseline bubbles feed this). The result is normalized so the +u
+    /// (tip) end points right, never left.
+    public static func rotation(bladeAngle: Double, spineSlope: Double) -> Double {
+        var a = bladeAngle + atan(spineSlope)
+        while a > .pi / 2 { a -= .pi }
+        while a <= -.pi / 2 { a += .pi }
+        return -a
+    }
+}

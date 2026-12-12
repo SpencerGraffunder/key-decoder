@@ -34,6 +34,9 @@ final class DecodeFlow {
     var params: CutGridParams?
     var warnings: [MeasurementPipeline.PipelineWarning] = []
     var pixelsPerMm = Perspective.pixelsPerMm()
+    /// Issue #5: key-zone tolerance slider (0 = strict/high-confidence only,
+    /// 1 = loose/include low-contrast areas). Drives live re-segmentation.
+    var tolerance: Double = KDDemo.tolerance ?? 0.5
     /// Pure manual fallback (segmentation failed): digits entered by hand.
     var manualDigits: [Int] = []
 
@@ -42,6 +45,13 @@ final class DecodeFlow {
     /// change this, which the review screen watches to drive its two-stage
     /// flow (statusMessage alone can't signal "success" — it may already be "").
     private(set) var pickGeneration = 0
+    /// Bumps every time `scene` changes for any reason (pick, re-pick,
+    /// tolerance pass) — the review screen rebuilds its glow off this.
+    private(set) var sceneGeneration = 0
+    private var isTolerancing = false
+    private var pendingTolerance: Double?
+    private static let toleranceFailMessage =
+        "No key zone found at this tolerance — raise the slider or tap the key."
 
     /// Bounding box of the whole detected key (bow through tip) in corrected
     /// image coordinates — the target for "zoom to key".
@@ -145,6 +155,8 @@ final class DecodeFlow {
         // transition here, after the seed is chosen, so no branch can bypass
         // the corner editor now or when new branches are added later.
         step = .cardEditor
+        // Demo hook (launch args): answer "Use card" for the simulator shots.
+        if KDDemo.auto, let q = quad { confirmQuad(q) }
     }
 
     func confirmQuad(_ newQuad: [CGPoint]) {
@@ -212,7 +224,10 @@ final class DecodeFlow {
         warnings = outcome.warnings
         systemID = outcome.result.params.systemID
         statusMessage = ""
+        sceneGeneration += 1
         step = .review
+        // Demo hook: screenshot the tolerance slider mid-travel.
+        if KDDemo.tolerance != nil { setTolerance(KDDemo.tolerance!) }
     }
 
     /// Switch key system and re-run the automatic grid fit.
@@ -230,6 +245,78 @@ final class DecodeFlow {
             params = output.result.params
             warnings = output.warnings
         }
+    }
+
+    // MARK: - Key-zone tolerance (issue #5)
+
+    /// The review-screen slider: higher tolerance includes lower-contrast key
+    /// areas (a tip nearly matching the card), lower keeps only areas the
+    /// segmentation is confident about. Re-segments the ALREADY-corrected
+    /// frame (the warp is not re-run), and the newest value always wins: a
+    /// drag mid-flight queues the latest slider value and reruns on finish.
+    func setTolerance(_ value: Double) {
+        let v = min(max(value, 0), 1)
+        tolerance = v
+        guard scene != nil else { return }
+        if isTolerancing {
+            pendingTolerance = v
+            return
+        }
+        runTolerancePass(v)
+    }
+
+    private func runTolerancePass(_ v: Double) {
+        guard let sc = scene, let system = currentSystem else { return }
+        isTolerancing = true
+        let corrected = sc.corrected, ppm = sc.pixelsPerMm, margin = sc.marginFrac
+        Task { @MainActor in
+            let rebuilt = await Task.detached(priority: .userInitiated) { ()
+                -> (scene: MeasurementPipeline.Scene, out: MeasurementPipeline.Output)? in
+                guard let next = MeasurementPipeline.resegment(
+                    corrected: corrected, pixelsPerMm: ppm,
+                    marginFrac: margin, tolerance: v
+                ) else { return nil }
+                return (next, MeasurementPipeline.measure(scene: next, system: system))
+            }.value
+            if let rebuilt {
+                scene = rebuilt.scene
+                pixelsPerMm = rebuilt.scene.pixelsPerMm
+                result = rebuilt.out.result
+                params = rebuilt.out.result.params
+                warnings = rebuilt.out.warnings
+                if statusMessage == Self.toleranceFailMessage { statusMessage = "" }
+                sceneGeneration += 1
+            } else {
+                // Strict end found nothing key-sized — keep the last scene,
+                // say so in the confirm banner.
+                statusMessage = Self.toleranceFailMessage
+            }
+            isTolerancing = false
+            if let p = pendingTolerance, p != tolerance {
+                pendingTolerance = nil
+                runTolerancePass(tolerance)
+            } else {
+                pendingTolerance = nil
+            }
+        }
+    }
+
+    // MARK: - Level image (issue #4)
+
+    /// Rotation (radians) that lays the detected key level. Follows the auto
+    /// blade angle plus the spine slope the user drags (issue #6 handles) —
+    /// the image re-levels while a spine end is dragged until the key sits
+    /// straight. 0 in manual mode (nothing detected).
+    var levelAngle: Double {
+        guard let scene else { return 0 }
+        let slope = params?.spine.slope ?? scene.blade.spine.slope
+        return KeyLevel.rotation(bladeAngle: scene.blade.angle, spineSlope: slope)
+    }
+
+    /// Corrected image baked level — what the library/gallery saves and shows.
+    var levelCorrectedImage: UIImage? {
+        guard let image = correctedImage else { return nil }
+        return image.rotatedForLevel(angle: CGFloat(levelAngle))
     }
 
     // MARK: - Manual adjust (review markers)
@@ -289,6 +376,7 @@ final class DecodeFlow {
             manualDigits = []
             statusMessage = ""
             pickGeneration += 1
+            sceneGeneration += 1
             isPicking = false
         }
     }
@@ -334,16 +422,86 @@ final class DecodeFlow {
         remeasureManual()
     }
 
+    /// Issue #6: a dragged cut bubble is FREE — it stays where dropped (never
+    /// snaps back onto the auto contour). Its u moves the sampling position
+    /// (clamped so cuts can't swap), its v overrides the contour depth for
+    /// that cut (spine→point distance).
     func dragCut(_ index: Int, toImagePoint point: CGPoint) {
-        guard let blade = scene?.blade, var params, let result,
-              currentSystem != nil else { return }
+        guard let sc = scene, var params, let result else { return }
+        let blade = sc.blade
+        let uv = blade.uv(point)
+        let centers = result.cuts.map(\.centerU)
+        let spacingPx = (currentSystem?.spacingIn ?? 0.15) * 25.4 * sc.pixelsPerMm
+        let minGap = max(6.0, 0.35 * spacingPx)
+        let clampedU = CutMeasurementEngine.clampCutU(
+            uv.u, index: index, centers: centers, direction: params.direction,
+            minGap: minGap, uMin: blade.uMin, uMax: blade.uMax
+        )
         let existing = params.cutDeltaPx.indices.contains(index) ? params.cutDeltaPx[index] : 0
         let nominal = result.cuts[index].centerU - existing
-        let newDelta = blade.uv(point).u - nominal
         while params.cutDeltaPx.count <= index { params.cutDeltaPx.append(0) }
-        params.cutDeltaPx[index] = newDelta
+        params.cutDeltaPx[index] = clampedU - nominal
+        if params.cutManualV == nil { params.cutManualV = [:] }
+        params.cutManualV?[index] = uv.v
         self.params = params
         remeasureManual()
+    }
+
+    /// Issue #6 "top of the key" bubble: parallel-shifts the spine (the depth
+    /// datum) so a bad auto line can be fixed by dragging.
+    func dragTop(toImagePoint point: CGPoint) {
+        guard let blade = scene?.blade, var params else { return }
+        let uv = blade.uv(point)
+        params.spine.intercept = uv.v - params.spine.slope * uv.u
+        self.params = params
+        remeasureManual()
+    }
+
+    /// Issue #6 "baseline" bubble: drops a user baseline (parallel to the
+    /// spine through the dragged point) that replaces the contour for every
+    /// cut without its own manual point.
+    func dragBaseline(toImagePoint point: CGPoint) {
+        guard let blade = scene?.blade, var params else { return }
+        let uv = blade.uv(point)
+        params.baseLine = SpineLine(
+            slope: params.spine.slope, intercept: uv.v - params.spine.slope * uv.u
+        )
+        self.params = params
+        remeasureManual()
+    }
+
+    /// "point" button in the cut row: drop that cut's manual sampling point
+    /// and go back to reading the contour there.
+    func clearCutPoint(_ index: Int) {
+        guard var params else { return }
+        params.cutManualV?[index] = nil
+        if params.cutManualV?.isEmpty == true { params.cutManualV = nil }
+        self.params = params
+        remeasureManual()
+    }
+
+    /// Demo hook (launch args): scripted marker drags so a screenshot shows
+    /// the bubbles sitting OFF their auto lines and staying there.
+    func applyDemoDrags() {
+        guard KDDemo.drag, let sc = scene, let result, params != nil,
+              result.cuts.count >= 3 else { return }
+        let blade = sc.blade
+        let mid = result.cuts.count / 2
+        let c = result.cuts[mid].centerU
+        let spineV = blade.spine.v(at: c)
+        let edge = blade.cutEdgeV(at: c) ?? spineV + blade.bladeWidthPx
+        // Free bubble: below the notch floor (depth grows ~30%) and nudged
+        // along u — nowhere near the contour it started on.
+        dragCut(
+            mid,
+            toImagePoint: blade.xy(u: c + 0.4 * blade.bladeWidthPx,
+                                   v: spineV + (edge - spineV) * 1.3)
+        )
+        let us = result.cuts.map(\.centerU)
+        let uMid = ((us.min() ?? blade.shoulderU) + (us.max() ?? blade.tipU)) / 2
+        let spineMid = blade.spine.v(at: uMid)
+        dragBaseline(toImagePoint: blade.xy(u: uMid, v: spineMid + blade.bladeWidthPx * 0.5))
+        dragTop(toImagePoint: blade.xy(u: uMid, v: spineMid - blade.bladeWidthPx * 0.05))
     }
 
     /// Manual digit entry (works even when measurement data exists — overrides the digit).
@@ -397,6 +555,9 @@ final class DecodeFlow {
         cardDetectionFailed = false
         statusMessage = ""
         isPicking = false
+        tolerance = 0.5
+        isTolerancing = false
+        pendingTolerance = nil
     }
 }
 

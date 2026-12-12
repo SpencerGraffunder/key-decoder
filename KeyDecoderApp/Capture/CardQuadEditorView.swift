@@ -72,7 +72,10 @@ struct CardQuadEditorView: View {
                         if let cg = image.cgImage {
                             context.draw(
                                 Image(decorative: cg, scale: 1),
-                                in: fit.imageRectInView
+                                in: CGRect(
+                                    origin: fit.toView(.zero),
+                                    size: CGSize(width: pix.width * fit.scale, height: pix.height * fit.scale)
+                                )
                             )
                         }
                         if let dp = dragPoint {

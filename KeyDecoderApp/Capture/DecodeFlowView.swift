@@ -4,6 +4,14 @@ import SwiftUI
 struct DecodeFlowView: View {
     @State private var flow = DecodeFlow()
     @Environment(\.dismiss) private var dismiss
+    /// Issue-validation demo hook (KDDemo launch args): a photo to load
+    /// straight into the flow when the sheet appears.
+    private let demoPhotoPath: String?
+    @State private var demoStarted = false
+
+    init(demoPhotoPath: String? = nil) {
+        self.demoPhotoPath = demoPhotoPath
+    }
 
     var body: some View {
         NavigationStack {
@@ -13,6 +21,13 @@ struct DecodeFlowView: View {
                         Button("Close") { dismiss() }
                     }
                 }
+        }
+        .task {
+            guard let demoPhotoPath, !demoStarted, flow.photo == nil else { return }
+            demoStarted = true
+            if let image = KDDemo.loadPhoto() {
+                flow.handlePhoto(image)
+            }
         }
     }
 

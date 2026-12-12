@@ -33,6 +33,7 @@ final class SyntheticKeyTests: XCTestCase {
         var photoDownscale: Double = 1.0
         var keyShiftIn = 0.0      // slide the whole key along the card length
         var ringOnCard = false    // split-ring donut resting on the card
+        var tipLowContrast = false  // issue #5: tip sits just under the auto threshold
     }
 
     /// Draw the top-down card face with a key (spine up, cuts on the bottom edge).
@@ -84,9 +85,13 @@ final class SyntheticKeyTests: XCTestCase {
                 let yv = rootY + (bladeBottom - rootY) * min(1, ramp)
                 yEdge = min(yEdge, yv)
             }
+            // Issue #5 fixture: the tip columns (past the last cut) sit at
+            // ~60 levels of card contrast — under the auto threshold, above
+            // the loose one, exactly the "misses the tip" regime.
+            let colLevel: Double = style.tipLowContrast && Double(x) > lastCutX ? 172 : keyLevel
             var y = Int(spineY.rounded())
             while y <= Int(yEdge.rounded()) {
-                put(x, y, keyLevel)
+                put(x, y, colLevel)
                 y += 1
             }
             x += 1
@@ -197,6 +202,7 @@ final class SyntheticKeyTests: XCTestCase {
 
     private func decode(
         system: KeySystemDefinition, code: [Int], style: SceneStyle, seed: UInt64,
+        tolerance: Double = 0.5,
         file: StaticString = #filePath, line: UInt = #line
     ) -> MeasurementPipeline.Output? {
         var rng = SeededRNG(seed: seed)
@@ -209,7 +215,8 @@ final class SyntheticKeyTests: XCTestCase {
         let photo = warpToPhoto(card, quad: quad, canvas: canvas, style: style, rng: &rng)
         guard let warped = Perspective.warpGray(photo, quad: quad),
               let scene = MeasurementPipeline.analyzeScene(
-                  corrected: warped.image, pixelsPerMm: warped.image.pixelsPerMmForTest
+                  corrected: warped.image, pixelsPerMm: warped.image.pixelsPerMmForTest,
+                  tolerance: tolerance
               )
         else {
             XCTFail("pipeline could not segment the synthetic key", file: file, line: line)
@@ -458,6 +465,170 @@ final class SyntheticKeyTests: XCTestCase {
             out.result.cuts.allSatisfy { !$0.lowConfidence && !$0.outOfTable },
             "clean synthetic cuts flagged: \(out.result.cuts.map { ($0.index, $0.marginSteps) })"
         )
+    }
+
+    // MARK: - Issue #5: key-zone tolerance slider
+
+    func testToleranceScaleAnchors() throws {
+        // 0.5 is EXACTLY the auto behavior (every existing scenario unchanged);
+        // 0 raises the threshold (strict), 1 lowers it (loose); monotone.
+        XCTAssertEqual(KeySegmentation.toleranceScale(0.5), 1.0, accuracy: 1e-12)
+        XCTAssertGreaterThan(KeySegmentation.toleranceScale(0), 1)
+        XCTAssertLessThan(KeySegmentation.toleranceScale(1), 1)
+        XCTAssertLessThan(KeySegmentation.toleranceScale(0.9), KeySegmentation.toleranceScale(0.1))
+        XCTAssertEqual(
+            KeySegmentation.toleranceScale(-2), KeySegmentation.toleranceScale(0), accuracy: 1e-12
+        )
+        XCTAssertEqual(
+            KeySegmentation.toleranceScale(3), KeySegmentation.toleranceScale(1), accuracy: 1e-12
+        )
+    }
+
+    func testToleranceSliderRecoversLowContrastTip() throws {
+        // Issue #5's failure mode as a synthetic: the tip columns sit just
+        // under the auto threshold, so at the auto setting the app can't
+        // read this key at all — and the slider (loose) re-covers them.
+        // Expectations verified on the Linux probe (same render/warp path).
+        let kw1 = try system("kw1")
+        let style = SceneStyle(tipLowContrast: true)
+
+        // Scene without the helper's XCTFail: nil IS the expected answer.
+        func scene(_ tolerance: Double) -> MeasurementPipeline.Output? {
+            var rng = SeededRNG(seed: 14000)
+            let card = renderCard(system: kw1, code: [2, 3, 4, 5, 6], style: style, rng: &rng)
+            let canvas = CGSize(width: 3400, height: 2400)
+            let quad = photoQuad(canvas: canvas, rng: &rng)
+            let photo = warpToPhoto(card, quad: quad, canvas: canvas, style: style, rng: &rng)
+            guard let warped = Perspective.warpGray(photo, quad: quad),
+                  let sc = MeasurementPipeline.analyzeScene(
+                      corrected: warped.image,
+                      pixelsPerMm: warped.image.pixelsPerMmForTest,
+                      tolerance: tolerance
+                  )
+            else { return nil }
+            return MeasurementPipeline.measure(scene: sc, system: kw1)
+        }
+        XCTAssertNil(scene(0), "strict tolerance should miss the tip too")
+        XCTAssertNil(scene(0.5), "auto tolerance should miss the tip (issue #5)")
+        XCTAssertEqual(
+            scene(1)?.result.cuts.map(\.digit), [2, 3, 4, 5, 6],
+            "loose tolerance must read the key the auto setting misses"
+        )
+
+        // The green overlay's blob must move monotonically with the slider,
+        // and loose must add the tip's area back.
+        func area(_ tolerance: Double) -> Double {
+            var rng = SeededRNG(seed: 14000)
+            let card = renderCard(system: kw1, code: [2, 3, 4, 5, 6], style: style, rng: &rng)
+            let canvas = CGSize(width: 3400, height: 2400)
+            let quad = photoQuad(canvas: canvas, rng: &rng)
+            let photo = warpToPhoto(card, quad: quad, canvas: canvas, style: style, rng: &rng)
+            let warped = Perspective.warpGray(photo, quad: quad)
+            let seg = KeySegmentation.segment(
+                warped!.image, pixelsPerMm: warped!.image.pixelsPerMmForTest, tolerance: tolerance
+            )
+            return seg?.blobAreaFraction ?? -1
+        }
+        let strict = area(0), auto = area(0.5), loose = area(1)
+        XCTAssertGreaterThanOrEqual(strict, 0)
+        XCTAssertLessThanOrEqual(strict, auto, "strict tolerance included more than auto")
+        XCTAssertLessThanOrEqual(auto, loose + 1e-9, "loose tolerance included less than auto")
+        XCTAssertGreaterThan(loose - auto, 0.0003, "loose tolerance must re-cover the tip")
+    }
+
+    // MARK: - Issue #6: free bubbles, order, baseline
+
+    func testCutOrderClampPreventsSwaps() throws {
+        let asc = [100.0, 150.0, 200.0]
+        func clampA(_ u: Double, _ i: Int) -> Double {
+            CutMeasurementEngine.clampCutU(
+                u, index: i, centers: asc, direction: 1, minGap: 12, uMin: 0, uMax: 300
+            )
+        }
+        XCTAssertEqual(clampA(130, 1), 130, accuracy: 1e-9)     // free within the gap
+        XCTAssertEqual(clampA(80, 1), 112, accuracy: 1e-9)      // can't pass cut 1
+        XCTAssertEqual(clampA(170, 1), 170, accuracy: 1e-9)     // still left of cut 3
+        XCTAssertEqual(clampA(250, 0), 138, accuracy: 1e-9)     // first cut bounded by cut 2
+        XCTAssertEqual(clampA(10, 0), 10, accuracy: 1e-9)       // free toward the blade end
+        let desc = [200.0, 150.0, 100.0]
+        func clampD(_ u: Double, _ i: Int) -> Double {
+            CutMeasurementEngine.clampCutU(
+                u, index: i, centers: desc, direction: -1, minGap: 12, uMin: 0, uMax: 300
+            )
+        }
+        XCTAssertEqual(clampD(170, 1), 170, accuracy: 1e-9)
+        XCTAssertEqual(clampD(110, 1), 112, accuracy: 1e-9)     // descending mirrors
+        XCTAssertEqual(clampD(195, 1), 188, accuracy: 1e-9)
+    }
+
+    func testManualCutPointAndBaselineDepth() throws {
+        let kw1 = try system("kw1")
+        let out = try XCTUnwrap(
+            decode(system: kw1, code: [1, 5, 3, 2, 4], style: SceneStyle(), seed: 4800)
+        )
+        let scene = out.scene
+        let auto = out.result
+        XCTAssertTrue(scene.blade.spineIsTop, "synthetic key is spine-up")
+
+        // Dropping the bubble ON the contour floor point keeps the number;
+        // dropping it deeper grows the depth — the free point drives the read.
+        let c0 = auto.cuts[0]
+        let edgeV = try XCTUnwrap(scene.blade.cutEdgeV(at: c0.centerU))
+        var p = auto.params
+        p.cutManualV = [0: edgeV]
+        let onPoint = MeasurementPipeline.remeasure(scene: scene, system: kw1, params: p)
+        XCTAssertEqual(onPoint.cuts[0].digit, c0.digit)
+        XCTAssertEqual(onPoint.cuts[0].depthIn, c0.depthIn, accuracy: 0.004)
+        let spine0 = p.spine.v(at: c0.centerU)
+        p.cutManualV = [0: spine0 + (edgeV - spine0) * 1.5]
+        let deep = MeasurementPipeline.remeasure(scene: scene, system: kw1, params: p)
+        XCTAssertGreaterThan(deep.cuts[0].depthIn, c0.depthIn + 0.01)
+        // Untouched cuts keep the auto numbers.
+        XCTAssertEqual(deep.cuts[3].digit, auto.cuts[3].digit)
+
+        // A user baseline (parallel to the spine) replaces the contour for
+        // EVERY cut without its own manual point: depth = spine→line distance.
+        var bp = auto.params
+        bp.baseLine = SpineLine(
+            slope: bp.spine.slope,
+            intercept: bp.spine.intercept + scene.blade.bladeWidthPx * 0.5
+        )
+        let lined = MeasurementPipeline.remeasure(scene: scene, system: kw1, params: bp)
+        let expectedIn = 0.5 * scene.blade.bladeWidthPx / (scene.pixelsPerMm * 25.4)
+        XCTAssertFalse(lined.cuts.isEmpty)
+        for cut in lined.cuts {
+            XCTAssertEqual(cut.depthIn, expectedIn, accuracy: expectedIn * 0.05 + 1e-9)
+        }
+    }
+
+    func testGridParamsDecodesOldStoredJSON() throws {
+        // Issue #6 adds optional CutGridParams fields — stored grids from
+        // older saves must still decode (nil = auto contour everywhere).
+        let json = """
+        {"shoulderU":10,"direction":1,"spine":{"slope":0.01,"intercept":5},\
+        "offsetPx":0,"systemID":"kw1","digitOverrides":{},"cutDeltaPx":[1,2]}
+        """
+        let p = try JSONDecoder().decode(CutGridParams.self, from: Data(json.utf8))
+        XCTAssertNil(p.cutManualV)
+        XCTAssertNil(p.baseLine)
+    }
+
+    // MARK: - Issue #4: level image rotation
+
+    func testKeyLevelRotationLevelsTheBlade() throws {
+        XCTAssertEqual(KeyLevel.rotation(bladeAngle: 0, spineSlope: 0), 0, accuracy: 1e-12)
+        XCTAssertEqual(KeyLevel.rotation(bladeAngle: 0.35, spineSlope: 0), -0.35, accuracy: 1e-12)
+        // The spine slope the user drags feeds the same math (issue #6).
+        XCTAssertEqual(KeyLevel.rotation(bladeAngle: 0.1, spineSlope: tan(0.2)), -0.3, accuracy: 1e-9)
+        // Every angle: after applying the rotation the blade axis is
+        // horizontal (either direction — content rotation is minimized),
+        // and the rotation itself never exceeds ±90°.
+        for theta in [0.0, 0.35, -0.5, 2.0, -.pi / 2, .pi / 2 - 0.05] {
+            let r = KeyLevel.rotation(bladeAngle: theta, spineSlope: 0)
+            let c = cos(theta + r)
+            XCTAssertEqual(c * c, 1, accuracy: 1e-9, "theta \(theta) not leveled")
+            XCTAssertLessThanOrEqual(abs(r), .pi / 2 + 1e-9, "theta \(theta) over-rotates")
+        }
     }
 }
 

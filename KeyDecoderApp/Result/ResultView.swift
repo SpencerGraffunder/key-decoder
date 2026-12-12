@@ -18,7 +18,7 @@ struct ResultView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 hero
-                if let image = flow.correctedImage {
+                if let image = flow.levelCorrectedImage ?? flow.correctedImage {
                     Image(uiImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
@@ -160,7 +160,8 @@ struct ResultView: View {
             systemID: system.id,
             systemName: system.name,
             photoFile: flow.photo.flatMap { ImageStore.save($0) },
-            correctedFile: flow.correctedImage.flatMap { ImageStore.save($0) }
+            correctedFile: (flow.levelCorrectedImage ?? flow.correctedImage)
+                .flatMap { ImageStore.save($0) }
         )
         record.snapshot = snapshot
         context.insert(record)
