@@ -36,6 +36,9 @@ targets:
     platform: iOS
     sources:
       - path: KeyDecoderApp
+      # Demo photo for the KDDemo launch args (simulator bit-selection shots).
+      - path: Support/SampleKey.jpg
+        buildPhase: resources
     dependencies:
       - target: KeyCore
     settings:

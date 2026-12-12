@@ -12,6 +12,15 @@ public struct KeyMaskResult {
 }
 
 public enum KeySegmentation {
+    /// Issue #5 tolerance knob: maps the review-screen slider (0...1) to a
+    /// threshold multiplier. 0 keeps only high-confidence (strong-contrast)
+    /// pixels (1.25× the auto threshold), 0.5 is exactly the auto threshold
+    /// (every existing probe scenario unchanged), 1 includes lower-contrast
+    /// areas such as a key tip nearly matching the card (0.75×).
+    public static func toleranceScale(_ tolerance: Double) -> Double {
+        1.25 - 0.5 * min(max(tolerance, 0), 1)
+    }
+
     /// Segment the key from the card face. Returns nil when nothing key-sized is found —
     /// every caller must then offer the manual path, never a dead end.
     /// `seed` overrides the automatic pick: the component CONTAINING the seed
@@ -19,7 +28,7 @@ public enum KeySegmentation {
     /// Returns nil when the seed lands on background.
     public static func segment(
         _ image: GrayImage, pixelsPerMm: Double, seed: (x: Int, y: Int)? = nil,
-        marginFrac: Double = 0
+        marginFrac: Double = 0, tolerance: Double = 0.5
     ) -> KeyMaskResult? {
         let w = image.width, h = image.height
         guard w > 64, h > 64 else { return nil }
@@ -186,7 +195,14 @@ public enum KeySegmentation {
         let floorT: UInt8 = padded && useField
             ? UInt8(max(8, min(45, (2.0 * cardSigma).rounded())))
             : UInt8(max(12, min(80, (3.5 * cardSigma).rounded())))
-        let t = max(otsuThreshold(histogram: hist, total: max(histTotal, 1)), floorT)
+        let tAuto = max(otsuThreshold(histogram: hist, total: max(histTotal, 1)), floorT)
+        // Tolerance (issue #5) scales the AUTO threshold, deliberately allowed
+        // under floorT at the loose end — that floor is tuned for the default
+        // setting, and "include the low-contrast tip" means accepting less.
+        // Hard noise bounds keep the knob from degenerating.
+        let t = UInt8(
+            max(6, min(230, (Double(tAuto) * Self.toleranceScale(tolerance)).rounded()))
+        )
 
         var mask = [Bool](repeating: false, count: w * h)
         if padded {

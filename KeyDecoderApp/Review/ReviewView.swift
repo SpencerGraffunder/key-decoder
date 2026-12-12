@@ -26,6 +26,22 @@ struct ReviewView: View {
     @State private var pinchBase: CGFloat?
     @State private var pinching = false
     @State private var pickMode = false
+    /// KDDemo launch-arg script (simulator screenshots): confirm + drag once.
+    @State private var demoDone = false
+
+    private func runDemoIfNeeded() {
+        guard KDDemo.auto, !KDDemo.holdKey, !demoDone, flow.scene != nil, keyConfirmed == false,
+              flow.result != nil else { return }
+        demoDone = true
+        withAnimation(.snappy) { confirmKey() }
+        if KDDemo.drag {
+            // After the zoom settles so the free bubbles land in a zoomed,
+            // level frame (and never snap back — nothing re-derives them).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                flow.applyDemoDrags()
+            }
+        }
+    }
 
     @State private var zoom: CGFloat = 1
     @State private var center: CGPoint?
@@ -47,6 +63,7 @@ struct ReviewView: View {
             header
             if let result = flow.result, flow.scene != nil {
                 markersView(result)
+                toleranceRow
                 confirmRow
                 cutList(result)
             } else {
@@ -98,8 +115,9 @@ struct ReviewView: View {
         }
         .onAppear {
             if flow.scene == nil { keyConfirmed = true }   // nothing to confirm in manual mode
+            runDemoIfNeeded()
         }
-        .task(id: flow.pickGeneration) { glow = buildGlow() }
+        .task(id: flow.sceneGeneration) { glow = buildGlow() }
         .onChange(of: flow.pickGeneration) { _, _ in
             // A pick finished. Empty status = success.
             guard flow.statusMessage.isEmpty else { return }
@@ -201,15 +219,26 @@ struct ReviewView: View {
                     width: image.cgImage?.width ?? Int(image.size.width),
                     height: image.cgImage?.height ?? Int(image.size.height)
                 )
-                let fit = ImageFit(imageSize: pix, viewSize: geo.size, zoom: zoom, center: center)
+                let fit = ImageFit(
+                    imageSize: pix, viewSize: geo.size,
+                    zoom: zoom, center: center, rotation: CGFloat(flow.levelAngle)
+                )
                 let hs = makeHandles(result: result, fit: fit)
                 ZStack(alignment: .topLeading) {
                     Canvas { context, _ in
+                        // Image + glow drawn through the ONE image→view
+                        // mapping (pan/zoom/level-rotation all live there).
+                        // Canvas coordinates are canvas-LOCAL (its top-left
+                        // is the view-space origin `fit` already maps into),
+                        // so the transform is set — never composed — here.
+                        var ctx = context
+                        ctx.transform = fit.imageToViewTransform
+                        let rect = CGRect(origin: .zero, size: pix)
                         if let cg = image.cgImage {
-                            context.draw(Image(decorative: cg, scale: 1), in: fit.imageRectInView)
+                            ctx.draw(Image(decorative: cg, scale: 1), in: rect)
                         }
                         if let glow {
-                            context.draw(Image(decorative: glow, scale: 1), in: fit.imageRectInView)
+                            ctx.draw(Image(decorative: glow, scale: 1), in: rect)
                         }
                     }
 
@@ -312,7 +341,11 @@ struct ReviewView: View {
             context.stroke(shoulder, with: .color(.yellow.opacity(0.9)), lineWidth: 2)
 
             for cut in result.cuts {
-                let edge = blade.cutEdgeV(at: cut.centerU)
+                // What the number actually reads: the dropped manual point,
+                // else the user baseline, else the auto contour (issue #6).
+                let edge = params.cutManualV?[cut.index]
+                    ?? params.baseLine?.v(at: cut.centerU)
+                    ?? blade.cutEdgeV(at: cut.centerU)
                     ?? params.spine.v(at: cut.centerU) + blade.bladeWidthPx
                 var tick = Path()
                 tick.move(to: fit.toView(blade.xy(u: cut.centerU, v: params.spine.v(at: cut.centerU))))
@@ -322,6 +355,17 @@ struct ReviewView: View {
                     with: .color(ReviewView.cutColor(cut).opacity(0.95)),
                     style: StrokeStyle(lineWidth: 2, dash: [4, 3])
                 )
+            }
+            if let base = params.baseLine {
+                // User baseline (issue #6): replaces the contour where set.
+                var line = Path()
+                line.move(to: fit.toView(
+                    blade.xy(u: blade.uMin, v: base.v(at: blade.uMin))
+                ))
+                line.addLine(to: fit.toView(
+                    blade.xy(u: blade.tipU, v: base.v(at: blade.tipU))
+                ))
+                context.stroke(line, with: .color(.pink.opacity(0.9)), lineWidth: 2)
             }
         }
         .allowsHitTesting(false)
@@ -334,10 +378,13 @@ struct ReviewView: View {
         return .green
     }
 
-    /// -100 shoulder, -101 spine, ≥0 cut index. apply receives a view-space point.
+    /// -100 shoulder, -101/-102 spine ends, -103 top, -104 baseline,
+    /// ≥0 cut index. apply receives a view-space point.
     private func makeHandles(result: CutScanResult, fit: ImageFit) -> [ReviewHandle] {
         guard let scene = flow.scene, let params = flow.params else { return [] }
         let blade = scene.blade
+        let cutUs = result.cuts.map(\.centerU)
+        let uMid = ((cutUs.min() ?? blade.shoulderU) + (cutUs.max() ?? blade.tipU)) / 2
         var out: [ReviewHandle] = [
             // Shoulder drag sits at the blade's BOTTOM corner so it never
             // collides with the spine line's shoulder-end handle.
@@ -361,13 +408,36 @@ struct ReviewView: View {
                 point: fit.toView(blade.xy(u: blade.tipU, v: params.spine.v(at: blade.tipU))),
                 color: .cyan
             ) { p in flow.dragSpineEnd(atU: blade.tipU, toImagePoint: fit.toImage(p)) },
+            // Issue #6: "top of the key" + "baseline" bubbles so a bad
+            // detection can be fixed by dragging the frame, not just nudging.
+            ReviewHandle(
+                id: -103,
+                point: fit.toView(blade.xy(u: uMid, v: params.spine.v(at: uMid))),
+                color: .orange
+            ) { p in flow.dragTop(toImagePoint: fit.toImage(p)) },
+            ReviewHandle(
+                id: -104,
+                point: fit.toView(blade.xy(
+                    u: uMid,
+                    v: params.baseLine?.v(at: uMid)
+                        ?? (blade.cutEdgeV(at: uMid)
+                            ?? params.spine.v(at: uMid) + blade.bladeWidthPx)
+                )),
+                color: .pink
+            ) { p in flow.dragBaseline(toImagePoint: fit.toImage(p)) },
         ]
         for cut in result.cuts {
-            let edgeV = blade.cutEdgeV(at: cut.centerU) ?? params.spine.v(at: cut.centerU)
+            // A dragged cut bubble STAYS where it was dropped (free point,
+            // issue #6) — it is never re-derived back onto the contour.
+            let manualV = params.cutManualV?[cut.index]
+            let v = manualV
+                ?? params.baseLine?.v(at: cut.centerU)
+                ?? blade.cutEdgeV(at: cut.centerU)
+                ?? params.spine.v(at: cut.centerU) + blade.bladeWidthPx
             out.append(ReviewHandle(
                 id: cut.index,
-                point: fit.toView(blade.xy(u: cut.centerU, v: edgeV)),
-                color: ReviewView.cutColor(cut)
+                point: fit.toView(blade.xy(u: cut.centerU, v: v)),
+                color: manualV != nil ? .blue : ReviewView.cutColor(cut)
             ) { p in flow.dragCut(cut.index, toImagePoint: fit.toImage(p)) })
         }
         return out
@@ -452,6 +522,37 @@ struct ReviewView: View {
 
     // MARK: - Stages
 
+    /// Issue #5: key-zone tolerance slider, shown in the key-confirm stage —
+    /// BEFORE the bit-selection adjust controls unlock. Moving it re-segments
+    /// the already-corrected frame, so the green glow updates live.
+    @ViewBuilder
+    private var toleranceRow: some View {
+        if confirmStage {
+            HStack(spacing: 10) {
+                Image(systemName: "dial.low")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("strict")
+                    .font(.caption2).foregroundStyle(.secondary)
+                Slider(
+                    value: Binding(
+                        get: { flow.tolerance },
+                        set: { flow.setTolerance($0) }
+                    ),
+                    in: 0...1
+                ) {
+                    Text("Key-zone tolerance")
+                }
+                .disabled(flow.isPicking)
+                Text("loose")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Key-zone tolerance. Higher includes lower-contrast areas like the key tip.")
+            .padding(.horizontal)
+            .padding(.top, 2)
+        }
+    }
+
     /// Confirm button row during stage 1; re-pick affordance during stage 2.
     @ViewBuilder
     private var confirmRow: some View {
@@ -530,8 +631,16 @@ struct ReviewView: View {
             width: image.cgImage?.width ?? Int(image.size.width),
             height: image.cgImage?.height ?? Int(image.size.height)
         )
-        let fit = ImageFit(imageSize: pix, viewSize: viewSize)
-        center = CGPoint(x: bbox.midX, y: bbox.midY)
+        let fit = ImageFit(imageSize: pix, viewSize: viewSize, rotation: CGFloat(flow.levelAngle))
+        // Keep the cut box centered on screen in ROTATED space: take its view
+        // bbox mid and map back to the image-space focus to place there.
+        let viewCorners = corners.map { fit.toView($0) }
+        var vLoX = viewCorners[0].x, vHiX = vLoX, vLoY = viewCorners[0].y, vHiY = vLoY
+        for c in viewCorners.dropFirst() {
+            vLoX = min(vLoX, c.x); vHiX = max(vHiX, c.x)
+            vLoY = min(vLoY, c.y); vHiY = max(vHiY, c.y)
+        }
+        center = fit.toImage(CGPoint(x: (vLoX + vHiX) / 2, y: (vLoY + vHiY) / 2))
         zoom = fit.zoomToFit(rect: bbox, fill: 0.85, maxZoom: 4.0)
         keyZoomActive = true
     }
@@ -557,13 +666,17 @@ struct ReviewView: View {
             pixels[i * 4 + 2] = UInt8(120 * Int(alpha) / 255)
             pixels[i * 4 + 3] = alpha
         }
-        guard let ctx = CGContext(
-            data: &pixels, width: m.width, height: m.height,
-            bitsPerComponent: 8, bytesPerRow: m.width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        return ctx.makeImage()
+        // The Data keeps the buffer alive for the CGImage's provider — a
+        // CGContext(data:&pixels) image would outlive the array's borrow and
+        // draw whatever the freed stack holds (that made the glow invisible).
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: m.width, height: m.height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: m.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+        )
     }
 
     // MARK: - Cut list
@@ -607,6 +720,12 @@ struct ReviewView: View {
             if cut.isManualOverride {
                 Button("auto") { flow.clearDigitOverride(cut.index) }
                     .font(.caption)
+            }
+            if flow.params?.cutManualV?[cut.index] != nil {
+                // Cut bubble was dragged: depth reads the free point (issue #6).
+                Button("point") { flow.clearCutPoint(cut.index) }
+                    .font(.caption)
+                    .accessibilityLabel("Clear manual sampling point for cut \(cut.index + 1)")
             }
         }
         .padding(.vertical, 2)
@@ -730,7 +849,7 @@ struct ReviewView: View {
 // MARK: - Marker handle
 
 private struct ReviewHandle: Identifiable {
-    let id: Int              // -100 shoulder, -101 spine, >= 0 cut index
+    let id: Int   // -100 shoulder, -101/-102 spine ends, -103 top, -104 baseline, >= 0 cut index
     let point: CGPoint       // view space
     let color: Color
     let apply: (CGPoint) -> Void

@@ -33,13 +33,18 @@ enum Preferences {
 
 struct RootView: View {
     @AppStorage(Preferences.legalAccepted) private var legalAccepted = false
+    /// KDDemo launch args (simulator validation): jump straight into decode.
+    @State private var demoDecode = KDDemo.active
 
     var body: some View {
         ZStack {
             MainTabs()
-            if !legalAccepted {
+            if !legalAccepted && !KDDemo.active {
                 LegalNotice { legalAccepted = true }
             }
+        }
+        .fullScreenCover(isPresented: $demoDecode) {
+            DecodeFlowView(demoPhotoPath: KDDemo.photoArg)
         }
     }
 }

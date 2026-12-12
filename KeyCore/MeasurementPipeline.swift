@@ -94,13 +94,31 @@ public enum MeasurementPipeline {
     #endif
 
     /// Corrected view → key mask + blade geometry. nil → manual review path.
+    /// `tolerance` is the issue #5 slider (KeySegmentation.toleranceScale).
     public static func analyzeScene(
-        corrected: GrayImage, pixelsPerMm: Double, seed: CGPoint? = nil, marginFrac: Double = 0
+        corrected: GrayImage, pixelsPerMm: Double, seed: CGPoint? = nil,
+        marginFrac: Double = 0, tolerance: Double = 0.5
     ) -> Scene? {
         let seedPair = seed.map { (x: Int($0.x.rounded()), y: Int($0.y.rounded())) }
-        guard let mask = KeySegmentation.segment(corrected, pixelsPerMm: pixelsPerMm, seed: seedPair, marginFrac: marginFrac),
+        guard let mask = KeySegmentation.segment(
+                corrected, pixelsPerMm: pixelsPerMm, seed: seedPair,
+                marginFrac: marginFrac, tolerance: tolerance
+              ),
               let blade = BladeAnalyzer.analyze(mask) else { return nil }
         return Scene(corrected: corrected, mask: mask, blade: blade, pixelsPerMm: pixelsPerMm, marginFrac: marginFrac)
+    }
+
+    /// Issue #5 live slider: re-segment an ALREADY-corrected frame at a new
+    /// tolerance. The expensive warp is reused; only segmentation + blade
+    /// geometry rerun. nil when nothing key-sized survives a stricter setting.
+    public static func resegment(
+        corrected: GrayImage, pixelsPerMm: Double, marginFrac: Double = 0,
+        tolerance: Double = 0.5
+    ) -> Scene? {
+        analyzeScene(
+            corrected: corrected, pixelsPerMm: pixelsPerMm,
+            marginFrac: marginFrac, tolerance: tolerance
+        )
     }
 
     /// Auto measurement. Headless blobs are resolved by trying both axis directions.

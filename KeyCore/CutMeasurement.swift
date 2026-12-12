@@ -17,11 +17,20 @@ public struct CutGridParams: Codable, Equatable {
     public var digitOverrides: [Int: Int]
     /// Per-cut center nudges from the review markers (pixels along u, additive).
     public var cutDeltaPx: [Double]
+    /// Issue #6: blade-space v where the user dropped a cut bubble. That cut's
+    /// depth is then read spine→point instead of off the auto contour, and the
+    /// bubble renders at the free point — it never snaps back to the contour.
+    public var cutManualV: [Int: Double]?
+    /// Issue #6: user-dragged baseline (cut-side datum) in blade space. When
+    /// set it replaces the auto contour for every cut lacking its own manual
+    /// point — fixing a segmentation that missed the tip or ate the edge.
+    public var baseLine: SpineLine?
 
     public init(
         shoulderU: Double, direction: Int, spine: SpineLine,
         offsetPx: Double, systemID: String, digitOverrides: [Int: Int] = [:],
-        cutDeltaPx: [Double] = []
+        cutDeltaPx: [Double] = [], cutManualV: [Int: Double]? = nil,
+        baseLine: SpineLine? = nil
     ) {
         self.shoulderU = shoulderU
         self.direction = direction
@@ -30,6 +39,8 @@ public struct CutGridParams: Codable, Equatable {
         self.systemID = systemID
         self.digitOverrides = digitOverrides
         self.cutDeltaPx = cutDeltaPx
+        self.cutManualV = cutManualV
+        self.baseLine = baseLine
     }
 }
 
@@ -101,7 +112,17 @@ public enum CutMeasurementEngine {
                 + params.offsetPx + nudge
             if center < blade.uMin || center > blade.uMax { beyond = true }
 
-            let sample = depthSample(blade: blade, params: params, center: center, windowPx: windowPx)
+            // A manual sampling point (issue #6) reads spine→dropped-point;
+            // otherwise the contour (or the user's baseline) supplies the edge.
+            let sample: (medianPx: Double, rmsPx: Double, missing: Int, noData: Bool)
+            if let mv = params.cutManualV?[i] {
+                let line = params.spine.v(at: center)
+                let depthPx = blade.spineIsTop ? mv - line : line - mv
+                let usable = depthPx > 0
+                sample = (usable ? depthPx : .nan, 0, 0, !usable)
+            } else {
+                sample = depthSample(blade: blade, params: params, center: center, windowPx: windowPx)
+            }
             let depthIn = sample.medianPx / ppmIn
             let lookup = system.lookup(depthIn: depthIn)
             let noiseRmsIn = sample.rmsPx / ppmIn
@@ -169,6 +190,29 @@ public enum CutMeasurementEngine {
         return anyData ? bestOffset : nil
     }
 
+    /// Issue #6 order preservation: clamp a dragged cut center so cuts can
+    /// never swap. `centers` are the current cut centers in index order;
+    /// direction +1 means centers ascend with index (cut 2 sits at higher u
+    /// than cut 1), -1 descends. The dragged cut keeps at least `minGap`
+    /// from its immediate neighbours and stays inside the blade.
+    public static func clampCutU(
+        _ u: Double, index: Int, centers: [Double], direction: Int,
+        minGap: Double, uMin: Double, uMax: Double
+    ) -> Double {
+        guard centers.indices.contains(index) else { return min(max(u, uMin), uMax) }
+        let ascending = direction >= 0
+        var lo = uMin, hi = uMax
+        if index > 0 {
+            let prev = centers[index - 1]
+            if ascending { lo = max(lo, prev + minGap) } else { hi = min(hi, prev - minGap) }
+        }
+        if index + 1 < centers.count {
+            let next = centers[index + 1]
+            if ascending { hi = min(hi, next - minGap) } else { lo = max(lo, next + minGap) }
+        }
+        return min(max(u, min(lo, hi)), max(lo, hi))
+    }
+
     private static func depthSample(
         blade: BladeAnalysis, params: CutGridParams, center: Double, windowPx: Int
     ) -> (medianPx: Double, rmsPx: Double, missing: Int, noData: Bool) {
@@ -178,7 +222,7 @@ public enum CutMeasurementEngine {
         var missing = 0
         var u = lo
         while u <= hi {
-            guard let edge = blade.cutEdgeV(at: u) else {
+            guard let edge = params.baseLine?.v(at: u) ?? blade.cutEdgeV(at: u) else {
                 missing += 1
                 u += 1
                 continue
